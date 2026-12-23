@@ -135,11 +135,20 @@ def _notif_busy(session: dict) -> bool:
     return bool(session.get("running") or session.get("_turn_cancel_requested"))
 
 
+def _notif_ownership_scope(sid: str, session: dict) -> tuple:
+    """Every live session and its keys: an ownership verdict holds only while none opens, closes or rotates its key."""
+    live = _notif_locked_sessions(
+        lambda ss: frozenset((other_sid, *sorted(_notif_current_keys(other_sid, other)))
+                             for other_sid, other in ss.items() if not other.get("_finalized")), frozenset())
+    return live, frozenset(_notif_current_keys(sid, session))
+
+
 def _notif_select_queued(sid: str, session: dict, events: list, foreign, waiting) -> list:
     """The queued ``events`` this poller takes; the rest keep their place, in order. Another live session's go into
     ``foreign``. Ours go into ``waiting`` while the session is busy and their status rows are already out; a new one
     takes the waiting ones along, so it cannot start a turn ahead of them."""
     from terminal_backends.hosted_scope import event_visible
+    from terminal_backends.process_registry import process_registry
 
     def is_foreign(evt):
         if evt in foreign:
@@ -155,10 +164,16 @@ def _notif_select_queued(sid: str, session: dict, events: list, foreign, waiting
         foreign.add(evt)
         return True
 
+    def needs_routing(evt):
+        """Even while busy: its status row is not out yet, or the running turn already read the result (drop it)."""
+        return evt not in waiting and (
+            _notification_event_dedup_key(evt) not in emitted
+            or evt.get("type", "completion") == "completion"
+            and process_registry.is_completion_consumed(evt.get("session_id", "")))
+
     mine = [evt for evt in events if not is_foreign(evt)]
     emitted = session.get("_notification_emitted", ())
-    if not _notif_busy(session) or any(evt not in waiting and _notification_event_dedup_key(evt) not in emitted
-                                       for evt in mine):
+    if not _notif_busy(session) or any(needs_routing(evt) for evt in mine):
         return mine
     for evt in mine:
         if evt not in waiting:
@@ -997,7 +1012,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     emitted = session.setdefault("_notification_emitted", set())
     handle = lambda events, deferred: _notif_handle_ready(
         sid, session, events, emitted, process_registry, format_process_notification, deferred)
-    foreign, waiting = (notification_park.Passed(lambda: _notif_current_keys(sid, session)) for _ in range(2))
+    foreign, waiting = notification_park.Passed(), notification_park.Passed()
     skip = lambda evt: evt in foreign or evt in waiting and _notif_busy(session)
     select = lambda events: _notif_select_queued(sid, session, events, foreign, waiting)
     last_kanban_poll = last_loop_poll = 0.0
@@ -1021,6 +1036,10 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
         # owner session stays protected from the reapers (it is in neither the queue nor ``running`` meanwhile).
         # Addressed events parked while their owner was not live (notification_park): once this session proves it
         # owns one, it is this session's to deliver, ahead of the shared queue.
+        if not queue.empty() or notification_park.parked():
+            scope = _notif_ownership_scope(sid, session)
+            foreign.refresh(scope)
+            waiting.refresh(scope)
         parked = _notif_claim_parked(sid, session, foreign)
         ready = []
         try:

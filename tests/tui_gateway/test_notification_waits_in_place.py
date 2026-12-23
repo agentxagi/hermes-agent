@@ -77,7 +77,8 @@ def pollers(monkeypatch, tmp_path):
     close_all_stores()
 
 
-@pytest.mark.parametrize("then", ["owner goes idle", "owner closes and is resumed", "every poller stops"])
+@pytest.mark.parametrize("then", ["owner goes idle", "owner closes and is resumed", "owner closes beside a second tab",
+                                  "every poller stops"])
 def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_order(pollers, tmp_path, then):
     start, stop, passes, work, turns, started = pollers
     for profile in ("mine", "other-1", "other-2"):
@@ -96,7 +97,7 @@ def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_orde
               for i in range(3)]
     for profile in ("other-1", "other-2"):
         start(profile, profile, profile)
-    if then == "owner goes idle":
+    if then in ("owner goes idle", "owner closes beside a second tab"):
         start("stale-parent-tab", "parent", "mine")  # the live continuation must still win over it
     owner = start("owner", "tip", "mine", running=True)
     for evt in events:
@@ -114,20 +115,29 @@ def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_orde
         owner["_finalized"] = True
         stop("owner")
         assert notification_park.parked() == events
+        passes(3)
+        work["store opens"] = 0
+        passes(3)
+        assert work["store opens"] == 0  # nor do parked ones
         with server._sessions_lock:
             del server._sessions["owner"]
         receiver = "resumed"
         start(receiver, "tip", "mine")
+    elif then == "owner closes beside a second tab":
+        receiver = "stale-parent-tab"  # it had passed these over while the continuation was live
+        owner["_finalized"] = True
+        stop("owner")
     else:
         stop(*list(started))
         assert list(process_registry.completion_queue.queue) == events
         start("other-1", "other-1", "other-1")
         start("owner", "tip", "mine")
 
-    wait_until(lambda: turns, what="the owner's turn")
+    delivered = lambda: "".join(text for _sid, text in turns)
+    wait_until(lambda: all(evt["output"] in delivered() for evt in events), what="the owner's turn")
     passes(2)
-    assert [sid for sid, _text in turns] == [receiver]
-    text = turns[0][1]
+    assert {sid for sid, _text in turns} == {receiver}
+    text = delivered()
     assert [text.count(evt["output"]) for evt in events] == [1, 1, 1]
     assert sorted(events, key=lambda evt: text.index(evt["output"])) == events
     assert process_registry.completion_queue.empty() and notification_park.parked() == []

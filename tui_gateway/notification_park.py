@@ -36,7 +36,7 @@ from typing import Callable
 logger = logging.getLogger(__name__)
 
 RETENTION_SECONDS = 600.0
-RECHECK_SECONDS = 5.0  # a passed-over event is judged again this often: its owner may have closed or been compressed
+RECHECK_SECONDS = 5.0  # a passed-over event is judged again this often, for changes no live session shows
 MAX_PARKED = 16
 MAX_PARKED_PER_KEY = 4
 _parked: list[tuple[float, dict]] = []
@@ -45,23 +45,25 @@ _lock = threading.Lock()
 
 class Passed:
     """Events one poller judged and did not take, queued or parked, so its next passes skip them without reading a
-    store. A verdict ends after ``RECHECK_SECONDS`` or when the session's own keys (``keys()``) change. Holding the
-    event keeps its ``id`` from being reused."""
+    store. A verdict ends after ``RECHECK_SECONDS`` or when ``refresh`` sees a new ``scope`` (what the verdicts were
+    judged against). Holding the event keeps its ``id`` from being reused."""
 
-    def __init__(self, keys: Callable[[], set]) -> None:
-        self._keys = keys
-        self._verdicts: dict[int, tuple[dict, float, set]] = {}
+    def __init__(self) -> None:
+        self._scope: object = None
+        self._verdicts: dict[int, tuple[dict, float]] = {}
+
+    def refresh(self, scope) -> None:
+        if scope != self._scope:
+            self._scope, self._verdicts = scope, {}
 
     def add(self, evt: dict) -> None:
         now = time.monotonic()
         self._verdicts = {key: verdict for key, verdict in self._verdicts.items() if verdict[1] > now}
-        self._verdicts[id(evt)] = (evt, now + RECHECK_SECONDS, self._keys())
+        self._verdicts[id(evt)] = (evt, now + RECHECK_SECONDS)
 
     def __contains__(self, evt: dict) -> bool:
-        if (verdict := self._verdicts.get(id(evt))) is None:
-            return False
-        _evt, deadline, keys = verdict
-        return time.monotonic() < deadline and keys == self._keys()
+        verdict = self._verdicts.get(id(evt))
+        return verdict is not None and time.monotonic() < verdict[1]
 
 
 def _parkable(evt: dict) -> bool:
