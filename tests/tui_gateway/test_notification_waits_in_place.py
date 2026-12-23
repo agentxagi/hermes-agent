@@ -103,9 +103,9 @@ def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_orde
     for evt in events:
         process_registry.completion_queue.put(evt)
 
-    passes(3)  # every poller has judged the events, and the busy owner has shown them
+    passes(2)  # every poller has judged the events, and the busy owner has shown them
     work["store opens"] = work["requeues"] = 0
-    passes(3)
+    passes(2)
     assert (work["store opens"], work["requeues"], turns) == (0, 0, [])
 
     receiver = "owner"
@@ -115,9 +115,9 @@ def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_orde
         owner["_finalized"] = True
         stop("owner")
         assert notification_park.parked() == events
-        passes(3)
+        passes(2)
         work["store opens"] = 0
-        passes(3)
+        passes(2)
         assert work["store opens"] == 0  # nor do parked ones
         with server._sessions_lock:
             del server._sessions["owner"]

@@ -54,33 +54,28 @@ def take_ready(queue, timeout: float, *, skip=None, select=None) -> list:
     A consumer that shares the queue passes both filters, and what they reject keeps its place in the queue:
     ``skip`` (cheap, runs under the mutex) names events that do not end the wait on their own; ``select`` returns
     the events to take from a snapshot, and runs outside the mutex because it may read a store."""
-    with queue.not_empty:
-        fresh = lambda: any(skip is None or not skip(evt) for evt in queue.queue)
-        if not (queue.not_empty.wait_for(fresh, timeout) if timeout > 0 else fresh()):
-            return []
-        events = list(queue.queue)
-        if select is None:
-            return _dequeue_locked(queue, events)
-    wanted = select(events)
-    with queue.not_empty:
-        if len(wanted) < len(events):
-            queue.not_empty.notify()  # ``put`` woke only this consumer: pass the wake on towards the owner
-        return _dequeue_locked(queue, wanted)
-
-
-def _dequeue_locked(queue, wanted) -> list:
-    """Remove and hold those of ``wanted`` no other consumer took meanwhile (caller holds the queue's mutex)."""
     from agent.subagents.background import completion_copy_id, mark_copy_held
-    ids = {id(evt) for evt in wanted}
-    events = [evt for evt in queue.queue if id(evt) in ids]
-    if events:
-        rest = [evt for evt in queue.queue if id(evt) not in ids]
-        queue.queue.clear()
-        queue.queue.extend(rest)
-        queue.not_full.notify_all()
-        _adjust((_owner(e) for e in events), +1)
-        for evt in events:
-            mark_copy_held(completion_copy_id(evt))
+
+    def ready():
+        return any(skip is None or not skip(evt) for evt in queue.queue)
+
+    with queue.not_empty:
+        if not (queue.not_empty.wait_for(ready, timeout) if timeout > 0 else ready()):
+            return []
+        seen = list(queue.queue)
+    wanted = {id(evt) for evt in (seen if select is None else select(seen))}
+    with queue.not_empty:
+        if len(wanted) < len(seen):
+            queue.not_empty.notify()  # ``put`` woke only this consumer: pass the wake on towards the owner
+        events = [evt for evt in queue.queue if id(evt) in wanted]  # another consumer may have taken some meanwhile
+        if events:
+            rest = [evt for evt in queue.queue if id(evt) not in wanted]
+            queue.queue.clear()
+            queue.queue.extend(rest)
+            queue.not_full.notify_all()
+            _adjust((_owner(e) for e in events), +1)
+            for evt in events:
+                mark_copy_held(completion_copy_id(evt))
     return events
 
 
