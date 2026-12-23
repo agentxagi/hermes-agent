@@ -44,23 +44,43 @@ def _adjust(owners, delta: int) -> None:
                 del _in_flight[owner]
 
 
-def take_ready(queue, timeout: float) -> list:
+def take_ready(queue, timeout: float, *, skip=None, select=None) -> list:
     """Dequeue everything queued (waiting up to ``timeout`` for the first event) and hold each event's owner in the
     same critical section, so no reaper check can observe an event as neither queued nor held. Delegation result
     copies are marked held there too (``agent.subagents.background.mark_copy_held``), so another session's orphan sweep never
     re-offers a copy this poller is still routing. The caller MUST pass the result to ``release`` once routing
-    returns."""
-    from agent.subagents.background import completion_copy_id, mark_copy_held
+    returns.
+
+    A consumer that shares the queue passes both filters, and what they reject keeps its place in the queue:
+    ``skip`` (cheap, runs under the mutex) names events that do not end the wait on their own; ``select`` returns
+    the events to take from a snapshot, and runs outside the mutex because it may read a store."""
     with queue.not_empty:
-        if not queue._qsize() and timeout > 0:
-            queue.not_empty.wait(timeout)
+        fresh = lambda: any(skip is None or not skip(evt) for evt in queue.queue)
+        if not (queue.not_empty.wait_for(fresh, timeout) if timeout > 0 else fresh()):
+            return []
         events = list(queue.queue)
+        if select is None:
+            return _dequeue_locked(queue, events)
+    wanted = select(events)
+    with queue.not_empty:
+        if len(wanted) < len(events):
+            queue.not_empty.notify()  # ``put`` woke only this consumer: pass the wake on towards the owner
+        return _dequeue_locked(queue, wanted)
+
+
+def _dequeue_locked(queue, wanted) -> list:
+    """Remove and hold those of ``wanted`` no other consumer took meanwhile (caller holds the queue's mutex)."""
+    from agent.subagents.background import completion_copy_id, mark_copy_held
+    ids = {id(evt) for evt in wanted}
+    events = [evt for evt in queue.queue if id(evt) in ids]
+    if events:
+        rest = [evt for evt in queue.queue if id(evt) not in ids]
         queue.queue.clear()
-        if events:
-            queue.not_full.notify_all()
-            _adjust((_owner(e) for e in events), +1)
-            for evt in events:
-                mark_copy_held(completion_copy_id(evt))
+        queue.queue.extend(rest)
+        queue.not_full.notify_all()
+        _adjust((_owner(e) for e in events), +1)
+        for evt in events:
+            mark_copy_held(completion_copy_id(evt))
     return events
 
 

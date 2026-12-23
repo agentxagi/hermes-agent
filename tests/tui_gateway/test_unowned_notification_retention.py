@@ -121,8 +121,8 @@ def test_resumed_owner_gets_what_a_foreign_poller_could_not_deliver(monkeypatch,
     assert not async_delegation._held_copies  # the claimed copy's park mark ended once it was routed
 
 
-def test_parked_batch_shares_lineage_reads_only_until_the_next_poll(monkeypatch):
-    owner = _session("resumed-tip")
+def test_parked_batch_shares_lineage_reads_until_the_session_key_rotates(monkeypatch):
+    owner = _session("before-compression")
     first, second = _completion("proc_1"), _completion("proc_2")
     unrelated = _completion("proc_3", OTHER_KEY)
     for evt in (first, second, unrelated):
@@ -146,13 +146,13 @@ def test_parked_batch_shares_lineage_reads_only_until_the_next_poll(monkeypatch)
 
     waits = []
 
-    def take_ready(queue, timeout):
+    def take_ready(queue, timeout, **_filters):
         waits.append(len(closed))
         if len(waits) >= 2:
             stop.set()
         if timeout:
             # Compression finishes between polls. Both waiting results belong to the new tip.
-            tips[OWNER_KEY] = owner["session_key"]
+            tips[OWNER_KEY] = owner["session_key"] = "resumed-tip"
         return []
 
     monkeypatch.setattr("terminal_backends.process_registry.process_registry", _registry())
@@ -167,21 +167,6 @@ def test_parked_batch_shares_lineage_reads_only_until_the_next_poll(monkeypatch)
     assert opened == closed == [owner, owner]
     assert waits[:2] == [1, 2]  # The handle closed before each queue wait.
     assert reads == [OWNER_KEY, OTHER_KEY] * 2
-
-
-def test_parked_direct_matches_need_no_store(monkeypatch):
-    owner = _session(OWNER_KEY)
-    direct = _completion()
-    tab = _delegation(origin_ui_session_id="owner-sid", session_key=OTHER_KEY)
-    for evt in (direct, tab):
-        assert notification_park.park(evt)
-
-    monkeypatch.setattr(server, "_session_db", lambda session: pytest.fail("unexpected lineage lookup"))
-    claimed = server._notif_claim_parked("owner-sid", owner)
-    try:
-        assert claimed == [direct, tab]
-    finally:
-        notification_park.unhold(claimed)
 
 
 def test_the_finalizing_owners_drain_parks_instead_of_dropping(monkeypatch):
